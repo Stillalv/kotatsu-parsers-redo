@@ -308,8 +308,31 @@ internal class AinzScans(context: MangaLoaderContext) :
 		return url.toString()
 	}
 
+	// Cached pages can still contain the retired AinzScans mirror URL.
+	override suspend fun getPageUrl(page: MangaPage): String {
+		val url = super.getPageUrl(page)
+		return url.toHttpUrlOrNull()?.let(::kiryuuImageUrl) ?: url
+	}
+
+	private fun kiryuuImageUrl(url: HttpUrl): String? {
+		val image = if (url.host == domain && url.encodedPath == "/api/agc-mirror/image-proxy") {
+			url.queryParameter("url")?.toHttpUrlOrNull() ?: return null
+		} else {
+			url
+		}
+		val prefix = "/wp-content/uploads/images/"
+		if (image.host != "yuucdn.com" || !image.encodedPath.startsWith(prefix)) return null
+		return HttpUrl.Builder()
+			.scheme("https")
+			.host("cdn.kiryuu.io")
+			.encodedPath("/ycdn/images/" + image.encodedPath.removePrefix(prefix))
+			.build()
+			.toString()
+	}
+
 	private fun normalizeImageUrl(url: String): String {
 		val httpUrl = "https://$domain/".toHttpUrlOrNull()?.resolve(url.trim()) ?: return url
+		kiryuuImageUrl(httpUrl)?.let { return it }
 		// The API still returns absolute upload URLs on retired AinzScans hosts.
 		val current = if (httpUrl.encodedPath.startsWith("/api/uploads/") &&
 			(httpUrl.host == "ainzscans01.com" || httpUrl.host.endsWith(".ainzscans01.com"))
