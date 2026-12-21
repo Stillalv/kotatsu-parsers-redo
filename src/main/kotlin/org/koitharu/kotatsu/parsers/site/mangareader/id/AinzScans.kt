@@ -1,6 +1,8 @@
 package org.koitharu.kotatsu.parsers.site.mangareader.id
 
 import okhttp3.Headers
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaSourceParser
@@ -14,9 +16,12 @@ import java.util.*
 internal class AinzScans(context: MangaLoaderContext) :
 	PagedMangaParser(context, MangaParserSource.AINZSCANS, pageSize = 30, searchPageSize = 30) {
 
-	override val configKeyDomain = ConfigKey.Domain("api.ainzscans01.com")
+	override val configKeyDomain = ConfigKey.Domain("v1.ainzscans.uk")
 
 	override val sourceLocale: Locale = Locale.ENGLISH
+
+	override val defaultSortOrder: SortOrder
+		get() = SortOrder.NEWEST
 
 	override val availableSortOrders: Set<SortOrder>
 		get() = EnumSet.of(
@@ -34,8 +39,12 @@ internal class AinzScans(context: MangaLoaderContext) :
 			isTagsExclusionSupported = false,
 		)
 
-	override suspend fun getFavicons(): Favicons {
-		return Favicons.single("https://$domain/api/uploads/site-branding/favicon-1773679687168-jsyhcr.png")
+	override suspend fun resolveLink(resolver: LinkResolver, link: HttpUrl): Manga? {
+		val segments = link.pathSegments
+		if (segments.firstOrNull() !in setOf("comic", "series") || segments.getOrNull(2) == "chapter") return null
+		val slug = segments.getOrNull(1)?.nullIfEmpty() ?: return null
+		// Keep the pre-migration series and chapter keys for existing libraries.
+		return resolver.resolveManga(this, "/series/$slug")
 	}
 
 	override suspend fun getFilterOptions(): MangaListFilterOptions {
@@ -47,8 +56,8 @@ internal class AinzScans(context: MangaLoaderContext) :
 	}
 
 	override fun getRequestHeaders(): Headers = super.getRequestHeaders().newBuilder()
-		.add("Referer", "https://v1.ainzscans01.com/")
-		.add("Origin", "https://v1.ainzscans01.com")
+		.add("Referer", "https://$domain/")
+		.add("Origin", "https://$domain")
 		.build()
 
 	private var genreCache: Map<String, MangaTag>? = null
@@ -74,7 +83,7 @@ internal class AinzScans(context: MangaLoaderContext) :
 		} catch (e: Exception) {
 			e.printStackTrace()
 		}
-		genreCache = map
+		if (map.isNotEmpty()) genreCache = map
 		return map
 	}
 
@@ -93,7 +102,7 @@ internal class AinzScans(context: MangaLoaderContext) :
 			append("&sort=")
 			append(
 				when (order) {
-					SortOrder.UPDATED -> "new"
+					SortOrder.UPDATED -> "latest"
 					SortOrder.POPULARITY -> "views"
 					SortOrder.NEWEST -> "new"
 					SortOrder.ALPHABETICAL -> "az"
@@ -138,6 +147,7 @@ internal class AinzScans(context: MangaLoaderContext) :
 
 	private fun parseListJson(json: String): List<Manga> {
 		val result = mutableListOf<Manga>()
+		val placeholders = mutableListOf<Manga>()
 		try {
 			val responseObj = org.json.JSONObject(json)
 			val dataArray = responseObj.optJSONArray("data") ?: return emptyList()
@@ -161,25 +171,30 @@ internal class AinzScans(context: MangaLoaderContext) :
 					url = relativeUrl,
 					title = obj.optString("title").ifEmpty { slug },
 					altTitles = emptySet(),
-					publicUrl = "https://$domain/series/$slug",
+					publicUrl = "https://$domain/comic/$slug",
 					rating = rating,
 					contentRating = ContentRating.SAFE,
-					coverUrl = obj.optString("poster_image_url").nullIfEmpty(),
+					coverUrl = coverUrl(obj),
 					tags = emptySet(),
 					state = state,
 					authors = setOfNotNull(obj.optString("author_name").takeIf { it.isNotEmpty() }),
 					source = source,
 				)
-				result.add(manga)
+				// Keep chapter-zero entries searchable, but list readable series first.
+				if (obj.optDouble("comic_latest_chapter_number") == 0.0) {
+					placeholders.add(manga)
+				} else {
+					result.add(manga)
+				}
 			}
 		} catch (e: Exception) {
 			e.printStackTrace()
 		}
-		return result
+		return result + placeholders
 	}
 
 	override suspend fun getDetails(manga: Manga): Manga {
-		val slug = manga.url.substringAfter("/series/")
+		val slug = manga.url.substringBefore('?').trimEnd('/').substringAfterLast('/')
 		val url = "https://$domain/api/series/comic/$slug"
 
 		val json = webClient.httpGet(url).body?.string()
@@ -215,6 +230,8 @@ internal class AinzScans(context: MangaLoaderContext) :
 			val chapters = parseUnitsJson(obj.optJSONArray("units"), relativeUrl, slug)
 
 			return manga.copy(
+				publicUrl = "https://$domain/comic/$slug",
+				coverUrl = coverUrl(obj) ?: manga.coverUrl,
 				title = obj.optString("title").takeIf { it.isNotEmpty() } ?: manga.title,
 				description = description,
 				rating = rating,
@@ -262,35 +279,50 @@ internal class AinzScans(context: MangaLoaderContext) :
 	}
 
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
-		val seriesSlug = chapter.url.substringAfter("/series/").substringBefore("/chapter")
-		val chapterSlug = chapter.url.substringAfter("/chapter/")
-		val url = "https://$domain/api/series/comic/$seriesSlug/chapter/$chapterSlug"
-
-		val json = webClient.httpGet(url).body?.string()
-			?: throw Exception("Failed to fetch chapter pages")
-		return parsePagesJson(json)
+		val path = chapter.url.substringBefore('?').trimEnd('/')
+		val seriesSlug = path.substringBefore("/chapter/").substringAfterLast('/')
+		val chapterSlug = path.substringAfter("/chapter/")
+		val url = HttpUrl.Builder().scheme("https").host(domain)
+			.addPathSegments("api/series/comic")
+			.addPathSegment(seriesSlug)
+			.addPathSegment("chapter")
+			.addPathSegment(chapterSlug)
+			.build()
+		val data = webClient.httpGet(url).parseJson().optJSONObject("chapter") ?: return emptyList()
+		val pages = data.optJSONArray("pages") ?: return emptyList()
+		return (0 until pages.length()).mapNotNull { i ->
+			val item = pages.optJSONObject(i) ?: return@mapNotNull null
+			val raw = item.optString("image_url").trim().takeIf { it.isNotEmpty() && it != "null" }
+				?: return@mapNotNull null
+			val image = normalizeImageUrl(raw)
+			MangaPage(id = generateUid(image), url = image, preview = null, source = source)
+		}
 	}
 
-	private fun parsePagesJson(json: String): List<MangaPage> {
-		try {
-			val obj = JSONObject(json)
-			val chapterObj = obj.optJSONObject("chapter") ?: return emptyList()
-			val pagesArray = chapterObj.optJSONArray("pages") ?: return emptyList()
+	private fun coverUrl(obj: JSONObject): String? {
+		val raw = obj.optString("poster_image_url").trim()
+		if (raw.isEmpty() || raw == "null") return null
+		val url = normalizeImageUrl(raw).toHttpUrlOrNull() ?: return null
+		// Legacy WordPress paths have no matching upload on the new server.
+		if (url.host == "ainzscans01.com" && url.encodedPath.startsWith("/wp-content/")) return null
+		return url.toString()
+	}
 
-			return (0 until pagesArray.length()).mapNotNull { i ->
-				val pageObj = pagesArray.getJSONObject(i)
-				val imgUrl = pageObj.optString("image_url").nullIfEmpty() ?: return@mapNotNull null
-				MangaPage(
-					id = generateUid(imgUrl),
-					url = imgUrl,
-					preview = null,
-					source = source,
-				)
-			}
-		} catch (e: Exception) {
-			e.printStackTrace()
-			return emptyList()
+	private fun normalizeImageUrl(url: String): String {
+		val httpUrl = "https://$domain/".toHttpUrlOrNull()?.resolve(url.trim()) ?: return url
+		// The API still returns absolute upload URLs on retired AinzScans hosts.
+		val current = if (httpUrl.encodedPath.startsWith("/api/uploads/") &&
+			(httpUrl.host == "ainzscans01.com" || httpUrl.host.endsWith(".ainzscans01.com"))
+		) {
+			httpUrl.newBuilder().scheme("https").host(domain).port(443).build()
+		} else {
+			httpUrl
 		}
+		val builder = current.newBuilder().scheme("https")
+		for (key in listOf("w", "width", "resize")) {
+			if (key in current.queryParameterNames) builder.removeAllQueryParameters(key)
+		}
+		return builder.build().toString()
 	}
 
 	private fun parseChapterDate(dateStr: String?): Long {
