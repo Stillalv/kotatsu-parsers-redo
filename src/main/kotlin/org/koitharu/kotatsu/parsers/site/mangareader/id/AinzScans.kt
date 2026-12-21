@@ -20,6 +20,9 @@ internal class AinzScans(context: MangaLoaderContext) :
 
 	override val sourceLocale: Locale = Locale.ENGLISH
 
+	override val defaultSortOrder: SortOrder
+		get() = SortOrder.NEWEST
+
 	override val availableSortOrders: Set<SortOrder>
 		get() = EnumSet.of(
 			SortOrder.UPDATED,
@@ -32,7 +35,7 @@ internal class AinzScans(context: MangaLoaderContext) :
 	override val filterCapabilities: MangaListFilterCapabilities
 		get() = MangaListFilterCapabilities(
 			isSearchSupported = true,
-			isMultipleTagsSupported = true,
+			isMultipleTagsSupported = false,
 			isTagsExclusionSupported = false,
 		)
 
@@ -144,6 +147,7 @@ internal class AinzScans(context: MangaLoaderContext) :
 
 	private fun parseListJson(json: String): List<Manga> {
 		val result = mutableListOf<Manga>()
+		val placeholders = mutableListOf<Manga>()
 		try {
 			val responseObj = org.json.JSONObject(json)
 			val dataArray = responseObj.optJSONArray("data") ?: return emptyList()
@@ -170,18 +174,23 @@ internal class AinzScans(context: MangaLoaderContext) :
 					publicUrl = "https://$domain/comic/$slug",
 					rating = rating,
 					contentRating = ContentRating.SAFE,
-					coverUrl = obj.optString("poster_image_url").nullIfEmpty()?.let(::normalizeImageUrl),
+					coverUrl = coverUrl(obj),
 					tags = emptySet(),
 					state = state,
 					authors = setOfNotNull(obj.optString("author_name").takeIf { it.isNotEmpty() }),
 					source = source,
 				)
-				result.add(manga)
+				// Keep chapter-zero entries searchable, but list readable series first.
+				if (obj.optDouble("comic_latest_chapter_number") == 0.0) {
+					placeholders.add(manga)
+				} else {
+					result.add(manga)
+				}
 			}
 		} catch (e: Exception) {
 			e.printStackTrace()
 		}
-		return result
+		return result + placeholders
 	}
 
 	override suspend fun getDetails(manga: Manga): Manga {
@@ -222,7 +231,7 @@ internal class AinzScans(context: MangaLoaderContext) :
 
 			return manga.copy(
 				publicUrl = "https://$domain/comic/$slug",
-				coverUrl = obj.optString("poster_image_url").nullIfEmpty()?.let(::normalizeImageUrl) ?: manga.coverUrl,
+				coverUrl = coverUrl(obj) ?: manga.coverUrl,
 				title = obj.optString("title").takeIf { it.isNotEmpty() } ?: manga.title,
 				description = description,
 				rating = rating,
@@ -288,6 +297,15 @@ internal class AinzScans(context: MangaLoaderContext) :
 			val image = normalizeImageUrl(raw)
 			MangaPage(id = generateUid(image), url = image, preview = null, source = source)
 		}
+	}
+
+	private fun coverUrl(obj: JSONObject): String? {
+		val raw = obj.optString("poster_image_url").trim()
+		if (raw.isEmpty() || raw == "null") return null
+		val url = normalizeImageUrl(raw).toHttpUrlOrNull() ?: return null
+		// Legacy WordPress paths have no matching upload on the new server.
+		if (url.host == "ainzscans01.com" && url.encodedPath.startsWith("/wp-content/")) return null
+		return url.toString()
 	}
 
 	private fun normalizeImageUrl(url: String): String {
