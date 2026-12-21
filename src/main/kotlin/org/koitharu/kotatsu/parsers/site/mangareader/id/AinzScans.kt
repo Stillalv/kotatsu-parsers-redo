@@ -35,7 +35,7 @@ internal class AinzScans(context: MangaLoaderContext) :
 	override val filterCapabilities: MangaListFilterCapabilities
 		get() = MangaListFilterCapabilities(
 			isSearchSupported = true,
-			isMultipleTagsSupported = false,
+			isMultipleTagsSupported = true,
 			isTagsExclusionSupported = false,
 		)
 
